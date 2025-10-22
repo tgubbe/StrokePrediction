@@ -1,0 +1,412 @@
+---
+title: "Stroke Prediction Model with Logistic Regression, Random Forest, & SVMs"
+date: "`October 22, 2025"
+output: pdf_document
+author: "Travis Gubbe"
+---
+
+## About Data Analysis Report
+
+This RMarkdown file contains the report of the data analysis done for the project on building and deploying a stroke prediction model in R. It contains analysis such as data exploration, summary statistics and building the prediction models. The final report was completed on `r date()`. 
+
+**Data Description:**
+
+According to the World Health Organization (WHO) stroke is the 2nd leading cause of death globally, responsible for approximately 11% of total deaths.
+
+This data set is used to predict whether a patient is likely to get stroke based on the input parameters like gender, age, various diseases, and smoking status. Each row in the data provides relevant information about the patient.
+
+The data set can be found on Kaggle at the following link:
+https://www.kaggle.com/datasets/fedesoriano/stroke-prediction-dataset.
+
+
+## Task One: Import data and data preprocessing
+
+### Load data and install packages
+
+First, the libraries expected to be used in the analysis is loaded into R. 
+```{r libraries, warning=FALSE}
+library(tidyr)
+library(formatR)
+library(dplyr) #Data manipulation
+library(ggplot2)
+library(ROSE) #ovun sampling
+library(randomForest) #Random Forest
+library(MASS) #step AIC
+library(car)
+library(caret) #Classification and Regression & Confusion Matrix
+library(e1071) #SVM
+library(pROC) #ROC Curve
+library(pander)
+```
+
+Next, the data set is loaded into R.
+```{r dataset}
+#Load the data frame.
+health <- read.csv('~/R datasets/stroke_data.csv')
+```
+
+### Describe and explore the data
+Before beginning the analysis process, the data is viewed to better understand the data types and variables.
+
+```{r summary}
+#Inspect the data frame.
+head(health)
+#View summary of the data frame.
+summary(health)
+#View the column names.
+colnames(health)
+#View data types in the data frame.
+str(health)
+```
+I removed the ID variable since it is not needed. In addition, data tables are created to have an understanding of each variable's distribution. It is clear that the stroke variable is highly imbalanced (much more observations did not have a stroke). This is a key detail to keep in mind when creating the prediction models. 
+
+```{r remove_id}
+#Removes id column from data frame.
+health <- health[,-c(1)]
+```
+
+```{r tables, echo= FALSE}
+table(health$gender)
+
+table(health$stroke)
+
+table(health$smoking_status)
+
+table(health$work_type)
+
+table(health$ever_married)
+
+table(health$Residence_type)
+```
+Before proceeding, the one observation with gender marked as 'Other' is removed since it is an outlier, and BMI is converted to a numeric value.
+
+```{r data_manipulation}
+#Removes value with gender = 'Other'
+health <- health[-(which(health$gender %in% 'Other')),]
+#Double checks if correct value was removed.
+table(health$gender)
+#Convert BMI data types from character to numeric.
+health$bmi <- as.numeric(as.character(health$bmi))
+#Double checks if BMI data type converted to numeric.
+str(health)
+```
+Duplicate values are checked in the data set. The only duplicate found is BMI, though this is not uncommon since BMI can have common values.
+
+```{r summary2}
+colSums(is.na(health))
+duplicates <- health%>%duplicated()
+
+duplicates_count <- duplicates%>%table()
+duplicates_count
+```
+Since the data is pretty clean, it is time to explore distributions and any noticeable patterns.
+
+### Exploratory Data Analysis
+First, the appropriate variables are factored since they are categorical. The factored variables are saved in a new data frame, which will be used going forward. 
+
+```{r factoring}
+health_data <- health
+health_data$stroke <- factor(health$stroke, levels = c(0,1))
+health_data$gender <- factor(health_data$gender)
+health_data$hypertension <- factor(health_data$hypertension)
+health_data$heart_disease <- factor(health_data$heart_disease)
+health_data$ever_married <- factor(health_data$ever_married)
+health_data$work_type <- factor(health_data$work_type)
+health_data$Residence_type <- factor(health_data$Residence_type)
+health_data$smoking_status <- factor(health_data$smoking_status)
+attach(health_data)
+```
+
+A couple bar plots are created to break down gender distribution, including the break down between the two genders and the break down of stroke variable by gender (if a subject has had a stroke or not). 
+```{r barplots, echo=FALSE, fig.width = 8, fig.height= 4}
+barplot(table(health$gender), col = c('Cyan3', 'goldenrod'))
+
+table.stroke_gender <- table(health$stroke, health$gender)
+
+barplot(table.stroke_gender, col = c("sienna1", "royalblue"), beside = T,
+        names.arg = c("Female", "Male"))
+legend("topright", legend = c("No Stroke", "Stroke"), fill = c("sienna1", "royalblue"))
+```
+A couple bar plots are created to compare the two continuous variables between the two stroke groups. There seems to be a difference in the glucose levels between the stroke groups based on the IQR and mean values, while there does not appear to be a noticeable difference in the BMI values between the two groups. This can also be hard to discern due to the large imbalance between the groups. 
+
+```{r EDA, echo=FALSE, fig.width = 8, fig.height = 4}
+par(mfrow = c(1,2))
+plot(stroke, avg_glucose_level, col = "blue", varwidth = T, ylab = "Glucose Level", xlab = "Stroke")
+plot(stroke, bmi, col = "blue", varwidth = T, ylab = "BMI", xlab = "Stroke")
+
+```
+Finally, a couple bar charts are completed to break down the stroke variable between the work groups and heart disease. From viewing the stacked bar charts, there does not appear to be a discernable pattern or trend related to strokes and work type or heart disease. 
+
+```{r ggplots, echo=FALSE, , fig.width = 8, fig.height = 4}
+ggplot(data = health_data, aes(x = work_type, fill = stroke))+geom_bar()
+
+ggplot(data = health_data, aes(x = heart_disease, fill = stroke))+geom_bar()
+```
+
+Now that there is a brief understanding of the distribution of the variables and their relationships, the prediction models can be created. 
+
+## Prediction models
+
+Before creating prediction models, training and testing data sets are created. A training data set is a subset of examples used to train the model, while the testing data set is a subset used to test the training model.
+
+```{r train_test, tidy=TRUE}
+set.seed(123)
+#New sample created for the training and testing data sets. The data is split with 75% in training and 25% in testing.
+sample <- sample(c(TRUE, FALSE), nrow(health_data), replace = TRUE, prob = c(0.75, 0.25))
+train_set <- health_data[sample, ]
+test_set <- health_data[-sample, ]
+#Imputates NA values in bmi column with the average bmi value
+mean_val <- mean(train_set$bmi, na.rm = TRUE)
+train_set$bmi[is.na(train_set$bmi)] <- mean_val
+test_set$bmi[is.na(test_set$bmi)] <- mean_val
+```
+
+From the bar plots, it is clear there is an imbalance between those who had a stroke and those who did not in the data. This could cause issues in creating a prediction model, which would most likely skew towards predicting much more "No" answers since there are significantly more within the sampled data. To solve this issue, oversampling and undersampling the training set data can be done. Oversampling duplicates random samples from the minority class, while undersampling randomly reduces samples from the majority class. Doing both helps to "even out" the bias and possibly improve the model's overall performance, which was done in this case do to the incredibly high imbalance in the data.
+
+```{r over_under_sampling}
+health_balance <- ovun.sample(stroke ~., data = train_set, N = nrow(train_set),
+                              method = "both", seed = 123)$data
+
+table(health_balance$stroke)
+```
+
+The table shows the training data set is now balanced, which will help with the prediction models.
+
+### Logistic Regression Model
+The first prediction model created was a logistic regression model since stroke is a binary categorical variable (either 0 or 1). The first logistic regression model was run with all variables to determine their significance to the model. The second logistic regression model keeps age, hypertension, work type, average glucose level, and BMI as variables, which are all statistically significant to stroke prediction. After running the predictive probabilities on the testing set and viewing the confusion matrix, the logistic regression model did relatively well, with an overall accuracy of  73.3% and an F1 score of 83.8%. The recall score (false negatives) did an excellent job, while the precision (false positives) did a little worse. This is fine in this scenario since its better to have a false positive for a stroke prediction than vice versa. 
+
+```{r logit_model, tidy = TRUE}
+#Logistic Regression model
+fit_glm <- glm(stroke ~ ., data = health_balance, family = binomial())
+summary(fit_glm)
+#2nd logistic regression model
+fit_glm2 <- glm(stroke ~ age+hypertension+work_type+avg_glucose_level+bmi,
+                data = health_balance, family = binomial())
+summary(fit_glm2)
+stepAIC(fit_glm2)
+#VIF values - all very low
+vif(fit_glm2)
+#Predictive probability on testing set
+pred_probs <- predict.glm(fit_glm2, newdata = test_set, type = "response")
+#Predicts if the patient will have a stroke, placing them in the "No" category if the prediction is less than 0.5 - otherwise, in the "Yes" category. 
+pred_log <- ifelse(pred_probs<0.5, 0, 1)
+#Creates confusion table displaying where each patient was placed and if they were placed in the right group
+confusion_table <- table(test_set$stroke, pred_log)
+#Displays confusion matrix and the statistics associated with the confusion matrix
+cm_log_stroke <- confusionMatrix(confusion_table, mode = "everything")
+cm_log_stroke
+#Calculates the accuracy, precision, and recall in the logistic regression model.
+log_precision = cm_log_stroke$byClass['Precision']
+log_recall = cm_log_stroke$byClass['Recall']
+log_f1_score = cm_log_stroke$byClass['F1']
+log_stroke_score = cm_log_stroke$byClass['Neg Pred Value']
+#Prints the accuracy, precision, and recall values for the logistic regression model.
+print(paste("Accuracy: 0.733"))
+print(paste("Total Precision: ", round(log_precision,3)))
+print(paste("Recall: ", round(log_recall,3)))
+print(paste("F1 Score: ", round(log_f1_score,3)))
+print(paste("Stroke Pred Score: ", round(log_stroke_score,3)))
+
+```
+
+An ROC curve is created to determine the model's performance as well as determine a more ideal cutoff point. Adjusting the cutoff point has a trade off - while it can improve precision, it can also affect the recall of the model. The ROC curve has an AUC (area under the curve) value of 0.843, which means the model has very good performance. 
+
+The optimal cutoffs calculated gave different values depending on the goal of the model. For this session, I chose the threshold value of 0.688 in hopes of improving precision and recall. Re-running the logistic regression model with the new value, the accuracy, precision, recall, and F1 scores all improved. However, this should be done with caution. When looking at the confusion matrix, the new cutoff point did a worse job predicting a stroke, even though it did much better predicting a patient not having a stroke. As such, 0.688 may not be the best alternative cutoff point. In comparison, using the threshold optimal cutoff of 0.447 yields a lower value for accuracy, precision, and F1 score, but improves the probability of correctly predicting a stroke. In the end, the choice of cutoff point is up to the user.
+
+Since I will show the overall performance of all three prediction model types, I will use the original cutoff point of 0.50 to demonstrate the performance of the logistic regression model. 
+
+```{r cutoff, tidy = TRUE}
+# Predicted probabilities for the positive class (stroke = 1)
+pred_probs_roc <- predict(fit_glm2, newdata = test_set, type = "response")
+
+# Create ROC object
+roc_obj <- roc(test_set$stroke, pred_probs_roc)
+
+# Plot ROC curve
+plot(roc_obj,
+     main = "ROC Curve for Stroke Prediction (fit_glm2)",
+     col = "steelblue", lwd = 2)
+
+#Plot ROC curve with AUC value
+plot(roc_obj, col = "blue", print.auc = TRUE, main = "ROC Curve for Capsule Prediction")
+opt <- coords(roc_obj, "best", ret = c("threshold", "sensitivity", "specificity", "fpr", "tpr"))
+print(opt)
+#Optimal cutoff points:
+#threshold: 0.447 sensitivity: 0.863 specificity: 0.688
+
+pred_log_roc <- ifelse(pred_probs<0.688, 0, 1)
+#Creates confusion table displaying where each patient was placed and if they were placed in the right group
+confusion_table_roc <- table(test_set$stroke, pred_log_roc)
+#Displays confusion matrix and the statistics associated with the confusion matrix
+cm_log_stroke_roc <- confusionMatrix(confusion_table_roc, mode = "everything")
+cm_log_stroke_roc
+#Calculates the accuracy, precision, and recall in the logistic regression model.
+log_precision_roc = cm_log_stroke_roc$byClass['Precision']
+log_recall_roc = cm_log_stroke_roc$byClass['Recall']
+log_f1_score_roc = cm_log_stroke_roc$byClass['F1']
+#Prints the accuracy, precision, and recall values for the logistic regression model.
+print(paste("Accuracy: ", '0.842'))
+print(paste("Total Precision: ", round(log_precision_roc,3)))
+print(paste("Recall: ", round(log_recall_roc,3)))
+print(paste("F1 Score: ", round(log_f1_score_roc,3)))
+
+pred_log_roc2 <- ifelse(pred_probs<0.447, 0, 1)
+#Creates confusion table displaying where each patient was placed and if they were placed in the right group
+confusion_table_roc2 <- table(test_set$stroke, pred_log_roc2)
+#Displays confusion matrix and the statistics associated with the confusion matrix
+cm_log_stroke_roc2 <- confusionMatrix(confusion_table_roc2, mode = "everything")
+cm_log_stroke_roc2
+#Calculates the accuracy, precision, and recall in the logistic regression model.
+log_precision_roc2 = cm_log_stroke_roc2$byClass['Precision']
+log_recall_roc2 = cm_log_stroke_roc2$byClass['Recall']
+log_f1_score_roc2 = cm_log_stroke_roc2$byClass['F1']
+log_stroke_score_roc2 = cm_log_stroke_roc2$byClass['Neg Pred Value']
+#Prints the accuracy, precision, and recall values for the logistic regression model.
+print(paste("Accuracy: ", '0.707'))
+print(paste("Total Precision: ", round(log_precision_roc2,3)))
+print(paste("Recall: ", round(log_recall_roc2,3)))
+print(paste("F1 Score: ", round(log_f1_score_roc2,3)))
+print(paste("Stroke Pred Score: ", round(log_stroke_score_roc2,3)))
+```
+### Random Forest
+Another prediction model that can be used is random forest modeling. Random forest is a classifying method consisting of many decision trees. By creating a "forest" of decision trees, the classifying model hopes to select it's best model by running many different decision trees and "takes the majority" to determine classification. To do so, random forest uses out-of-bag sampling.
+
+A random forest is created to determine the probability of stroke. The advantage of random forest is the Variable Importance Plot, showing the overall importance of each variable to the prediction model. In this case, age, average glucose level, and BMI scores seem to be the most important indicators. Unlike the logistic regression model, the random forest model does not see the significance of work type or hypertension when predicting stroke. 
+
+From the confusion matrix, the random forest model was slightly worse in accuracy, precision, and F1 score compared to the logistic regression model. When comparing the random forest confusion matrix to the original logistic regression confusion matrix, the random forest model did much better predicting a stroke (92.74% vs. 80.24%, respectively). From this perspective, a random forest model may be better in predicting a stroke compared to the logistic regression model, though it does come with much more false positives (~29% false positive rate).  
+
+```{r random_forest, tidy = TRUE}
+set.seed(123)
+#Random Forest for variables. mtry = 3 since there are 11 variables (square root of 12 is close to 3).
+fit_rf <- randomForest(factor(stroke) ~., mtry = 3, ntree = 500, nodesize = 3,
+                       maxnodes = 50, data = health_balance)
+#Sorts predictions into their respective class (0 or 1) depending on their value.
+predict_rf <- predict(fit_rf, test_set, type = "response")
+#Variable Importance Plot
+varImpPlot(fit_rf)
+#Creates and displays the confusion matrix table based on the actual and predicted values.
+confusion_table_rf <- table(test_set$stroke, predict_rf)
+#Displays confusion matrix and the statistics associated with the confusion matrix.
+cm_rf_stroke <- confusionMatrix(confusion_table_rf, mode = "everything")
+cm_rf_stroke
+#Calculates the accuracy, precision, and recall in the random forest model.
+rf_precision = cm_rf_stroke$byClass['Precision']
+rf_recall = cm_rf_stroke$byClass['Recall']
+rf_f1_score = cm_rf_stroke$byClass['F1']
+rf_stroke_score = cm_rf_stroke$byClass['Neg Pred Value']
+#Prints the accuracy, precision, and recall values for the random forest model.
+print(paste("Accuracy: ", '0.727'))
+print(paste("Precision: ", round(rf_precision,3)))
+print(paste("Recall: ", round(rf_recall,3)))
+print(paste("F1 Score: ", round(rf_f1_score,3)))
+print(paste("Stroke Pred Score: ", round(rf_stroke_score,3)))
+
+```
+
+The random forest model created above was in large part due to checking the model fit. This is done by viewing the ROC curve for the random forest model, as well as the out-of-bag probabilities for the testing and training sets. From the ROC, the area under the curve is 0.822, which indicates good model performance. The training AUC is 0.941 and the test AUC is 0.919, which means the model is not overfitting and has a good generalization.
+
+```{r rf_overfit, tidy = TRUE}
+#Creates the ROC for the random forest model.
+roc_rf <- roc(test_set$stroke, as.ordered(predict_rf))
+#Plots the ROC curve for the random forest model.
+plot(roc_rf, print.auc = TRUE)
+#Gives area under the curve. The closer to 1, the more accurate.
+auc(roc_rf)
+#Gives optimal cutoff points for threshold, sensitivity, and specificity.
+coords(roc_rf, "best", input = "sensitivity", 
+       ret = c("threshold")) #threshold = 0.5 (standard)
+# OOB ROC (approximation using predicted OOB probabilities)
+roc_train <- roc(health_balance$stroke, as.numeric(predict(fit_rf, type="vote")[,2]))
+auc_train <- auc(roc_train)
+
+# Test ROC (what you already have)
+roc_test <- roc(test_set$stroke, as.numeric(predict(fit_rf, newdata=test_set, type="vote")[,2]))
+auc_test <- auc(roc_test)
+
+print(paste("Training (OOB) AUC:", round(auc_train, 3)))
+print(paste("Test AUC:", round(auc_test, 3)))
+```
+### Support Vector Machines
+The next prediction method used is Support Vector Machines (SVMs). SVMs classify a variable using hyperplanes to best divide data into their respective classes. They can be useful with imbalanced data and works well with high-dimensional data. 
+
+Prior to creating the prediction models, the train and test sets are scaled (SVMs are more sensitive to scaling the data). Once complete, an initial prediction model is run with a ROC/AUC curve and initial predictive threshold of 0.50. From the ROC curve, it is determined to change the prediction threshold to 0.0588 for better results. The prediction model is re-run with this threshold, leading to a more accurate confusion matrix and table. 
+
+From the confusion table, the SVM prediction model had a lower accuracy, precision, recall, and F1 score compared to the prior two prediction models. However, the confusion matrix shows the SVM model does better predicting stroke than the logistic regression model (83.06% vs. 80.24%, respectively). Despite this, the random forest model still fared better predicting a stroke compared to all models. 
+
+```{r svm, tidy = TRUE}
+set.seed(123)
+#Create a copy of testing and training sets for SVM
+svm_train_balance <- train_set
+svm_test_balance <- test_set
+
+num_cols <- c("age", "avg_glucose_level", "bmi")
+
+#Impute numeric NAs on train, then apply same to test
+for (col in num_cols) {
+  med <- median(svm_train_balance[[col]], na.rm = TRUE)
+  svm_train_balance[[col]][is.na(svm_train_balance[[col]])] <- med
+  svm_test_balance[[col]][is.na(svm_test_balance[[col]])]   <- med
+}
+
+#Compute scaling params on train only
+mu  <- sapply(svm_train_balance[, num_cols, drop = FALSE], mean, na.rm = TRUE)
+sdv <- sapply(svm_train_balance[, num_cols, drop = FALSE], sd,   na.rm = TRUE)
+sdv[sdv == 0] <- 1  # guard against zero-variance
+
+#Apply scaling using train stats to both sets
+svm_train_balance[, num_cols] <- scale(svm_train_balance[, num_cols], center = mu, scale = sdv)
+svm_test_balance[,  num_cols] <- scale(svm_test_balance[,  num_cols], center = mu, scale = sdv)
+#SVM prediction model
+svm_model <- svm(stroke~., kernel = "radial", cost = 1,
+                 probability = TRUE, data =svm_train_balance)
+
+pred_svm <- predict(svm_model, svm_test_balance, probability = TRUE)
+probs <- attr(pred_svm, "probabilities")[, "1"]
+#ROC/AUC curve
+roc_svm <- roc(svm_test_balance$stroke, probs, levels = c("0","1"), positive = "1")
+plot(roc_svm, print.auc = TRUE, col = "blue")
+auc(roc_svm)
+best <- coords(roc_svm, "best", ret = c("threshold","sensitivity","specificity"))
+best #0.0588
+#Re-do SVM prediction model based on new threshold
+pred_svm_class <- ifelse(probs > 0.0588, "1", "0")
+#Creates and displays the confusion matrix table based on the actual and predicted values.
+confusion_table_svm2 <- table(svm_test_balance$stroke, pred_svm_class)
+#Displays confusion matrix and the statistics associated with the confusion matrix.
+cm_svm_stroke2 <- confusionMatrix(confusion_table_svm2, mode = "everything")
+cm_svm_stroke2
+#Calculates the accuracy, precision, and recall in the random forest model.
+svm_precision = cm_svm_stroke2$byClass['Precision']
+svm_recall = cm_svm_stroke2$byClass['Recall']
+svm_f1_score = cm_svm_stroke2$byClass['F1']
+svm_stroke_score = cm_svm_stroke2$byClass['Neg Pred Value']
+#Prints the accuracy, precision, and recall values for the random forest model.
+print(paste("Accuracy: ", "0.689"))
+print(paste("Total Precision: ", round(svm_precision,3)))
+print(paste("Recall: ", round(svm_recall,3)))
+print(paste("F1 Score: ", round(svm_f1_score,3)))
+print(paste("Stroke Pred Value: ", round(svm_stroke_score,3)))
+```
+### Summary Table
+After creating all three prediction models, the table below shows the best performance for each model:
+
+```{r pander_table, echo=FALSE}
+set.caption("Performance for Stroke Prediction Models")
+data.table = rbind(c('0.733', round(log_precision,3), round(log_recall,3), round(log_f1_score,3),round(log_stroke_score,3)), c('0.727', round(rf_precision,3), round(rf_recall,3), round(rf_f1_score,3), round(rf_stroke_score,3)), c('0.689', round(svm_precision,3), round(svm_recall,3), round(svm_f1_score,3), round(svm_stroke_score,3)))
+colnames(data.table) = c("Accuracy", "Precision", "Recall", "F1 Score", "Stroke Pred Value")
+rownames(data.table) = c("Logistic Regression", "Random Forest", "SVM")
+
+pander(data.table)
+```
+From the table, the logistic regression model had a higher accuracy, precision, and F1 score while the Random forest model performed the best with recall and the stroke prediction value. SVM was the worst prediction model of the three, though it fared well in recall and the stroke prediction value.
+
+## Findings and Conclusions
+This session demonstrated how to use logistic regression, random forest, and support vector machines to create a prediction model for stroke. These three predictive models work well with a binary classification outcome, as they classify an outcome based on probabilities. For this session, random forest seemed to be the best model for this data set classification. Additional variables or different model setups may change these results and are user-dependent. 
+
+This session demonstrated only three potential prediction modeling, though there are several more methods that can be done. Other popular methods include neural networks, decision trees, k-nearest neighbors, and naive bayes. All prediction models are only as effective as the understanding by the user of the model, as it is important to know model assumptions and diagnostics.
+
+Thank you for viewing my project.
+
+# END
+
+
